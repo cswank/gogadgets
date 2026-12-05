@@ -40,7 +40,10 @@ type MethodRunner struct {
 	step        int
 	uid         string
 	out         chan<- Message
-	timeOut     chan bool
+	timeOut     chan chan struct{}
+	//cancel is closed to stop the countdown of the current
+	//'wait for <time>' step.
+	cancel chan struct{}
 }
 
 func (m *MethodRunner) GetUID() string {
@@ -55,13 +58,17 @@ func (m *MethodRunner) Start(in <-chan Message, out chan<- Message) {
 	m.uid = m.GetUID()
 	m.out = out
 	shutdown := false
-	m.timeOut = make(chan bool)
+	m.timeOut = make(chan chan struct{})
 	for !shutdown {
 		select {
 		case msg := <-in:
 			shutdown = m.readMessage(&msg)
-		case <-m.timeOut:
-			m.runNextStep()
+		case cancel := <-m.timeOut:
+			//ignore countdowns that were canceled after they finished
+			if cancel == m.cancel {
+				m.cancel = nil
+				m.runNextStep()
+			}
 		}
 	}
 	m.out <- Message{}
@@ -88,6 +95,8 @@ func (m *MethodRunner) readMessage(msg *Message) (shutdown bool) {
 }
 
 func (m *MethodRunner) startMethod(msg *Message) {
+	//stop any wait left over from a method that is already running
+	m.clear()
 	if msg.Method.Step > 0 {
 		m.resumeMethod(msg)
 	} else {
@@ -131,6 +140,11 @@ func (m *MethodRunner) checkUpdate(msg *Message) {
 func (m *MethodRunner) clear() {
 	m.method = Method{}
 	m.step = -1
+	m.stepChecker = nil
+	if m.cancel != nil {
+		close(m.cancel)
+		m.cancel = nil
+	}
 }
 
 func (m *MethodRunner) runNextStep() {
@@ -168,7 +182,8 @@ func (m *MethodRunner) readWaitCommand(cmd string, resumeTime int) {
 	if strings.Index(cmd, "wait for user") == 0 {
 		m.setUserStepChecker(cmd)
 	} else if err == nil {
-		go m.doCountdown(waitTime)
+		m.cancel = make(chan struct{})
+		go m.doCountdown(waitTime, m.step, m.method.Steps, m.cancel)
 	} else {
 		m.setStepChecker(cmd)
 	}
@@ -270,37 +285,56 @@ func (m *MethodRunner) getWaitTime(cmd string, resumeTime time.Duration) (waitTi
 	return waitTime, err
 }
 
-func (m *MethodRunner) doCountdown(waitTime time.Duration) {
+func (m *MethodRunner) doCountdown(waitTime time.Duration, step int, steps []string, cancel chan struct{}) {
 	t1 := time.Now()
 	sleepTime := time.Duration(1 * time.Second)
 	i := 0.0
-	m.out <- Message{
-		Sender: m.uid,
-		Type:   METHODUPDATE,
-		Method: Method{
-			Time:  int(waitTime.Seconds()),
-			Step:  m.step,
-			Steps: m.method.Steps,
-		},
+	if !m.sendCountdown(int(waitTime.Seconds()), step, steps, cancel) {
+		return
 	}
 	for {
-		time.Sleep(sleepTime)
+		select {
+		case <-time.After(sleepTime):
+		case <-cancel:
+			return
+		}
 		i += 1.0
 		t2 := time.Now()
 		d := t2.Sub(t1)
 		sleepTime = time.Duration((1 - (d.Seconds() - i)) * float64(time.Second))
-		m.out <- Message{
-			Sender: m.uid,
-			Type:   METHODUPDATE,
-			Method: Method{
-				Time:  int(1 + waitTime.Seconds() - d.Seconds()),
-				Step:  m.step,
-				Steps: m.method.Steps,
-			},
-		}
-		if d > waitTime {
-			m.timeOut <- true
+		if !m.sendCountdown(int(1+waitTime.Seconds()-d.Seconds()), step, steps, cancel) {
 			return
 		}
+		if d > waitTime {
+			select {
+			case m.timeOut <- cancel:
+			case <-cancel:
+			}
+			return
+		}
+	}
+}
+
+//sendCountdown reports the time left in a wait.  It returns false
+//if the wait was canceled.
+func (m *MethodRunner) sendCountdown(t, step int, steps []string, cancel chan struct{}) bool {
+	select {
+	case <-cancel:
+		return false
+	default:
+	}
+	select {
+	case m.out <- Message{
+		Sender: m.uid,
+		Type:   METHODUPDATE,
+		Method: Method{
+			Time:  t,
+			Step:  step,
+			Steps: steps,
+		},
+	}:
+		return true
+	case <-cancel:
+		return false
 	}
 }

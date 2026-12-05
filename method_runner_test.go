@@ -71,6 +71,94 @@ var _ = Describe("method runner", func() {
 			Expect(msg.Body).To(Equal("shutdown"))
 		})
 
+		It("cancels a countdown when a new method is started", func() {
+			go m.Start(out, in)
+			msgs := make(chan gogadgets.Message, 100)
+			go func() {
+				for msg := range in {
+					msgs <- msg
+				}
+			}()
+
+			out <- gogadgets.Message{
+				Type: gogadgets.METHOD,
+				Method: gogadgets.Method{
+					Steps: []string{
+						"wait for 1 second",
+						"turn on old",
+					},
+				},
+			}
+			out <- gogadgets.Message{
+				Type: gogadgets.METHOD,
+				Method: gogadgets.Method{
+					Steps: []string{
+						"wait for user to say ok",
+						"turn on new",
+					},
+				},
+			}
+
+			timeout := time.After(2500 * time.Millisecond)
+			for {
+				select {
+				case msg := <-msgs:
+					Expect(msg.Body).ToNot(Equal("turn on old"))
+					Expect(msg.Body).ToNot(Equal("turn on new"))
+				case <-timeout:
+					return
+				}
+			}
+		})
+
+		It("cancels a sensor wait when a new method is started", func() {
+			go m.Start(out, in)
+			msgs := make(chan gogadgets.Message, 100)
+			go func() {
+				for msg := range in {
+					msgs <- msg
+				}
+			}()
+
+			out <- gogadgets.Message{
+				Type: gogadgets.METHOD,
+				Method: gogadgets.Method{
+					Steps: []string{
+						"wait for sun temperature <= 100 C",
+						"turn on old",
+					},
+				},
+			}
+			out <- gogadgets.Message{
+				Type: gogadgets.METHOD,
+				Method: gogadgets.Method{
+					Steps: []string{
+						"wait for 10 seconds",
+						"turn on new",
+					},
+				},
+			}
+			out <- gogadgets.Message{
+				Sender: "sun temperature",
+				Type:   "update",
+				Value: gogadgets.Value{
+					Value: 50.0,
+					Units: "C",
+				},
+			}
+
+			timeout := time.After(200 * time.Millisecond)
+			for {
+				select {
+				case msg := <-msgs:
+					Expect(msg.Body).ToNot(Equal("turn on old"))
+					Expect(msg.Body).ToNot(Equal("turn on new"))
+				case <-timeout:
+					return
+				}
+			}
+		})
+
 		It("runs a method with a wait command", func() {
 			go m.Start(out, in)
 			msg := gogadgets.Message{
